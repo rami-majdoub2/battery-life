@@ -4,6 +4,8 @@ import textwrap
 import unittest
 from pathlib import Path
 
+from battery_tracker import gui
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -15,6 +17,32 @@ def _run_gui_script(script: str, timeout: int = 20) -> subprocess.CompletedProce
         text=True,
         timeout=timeout,
     )
+
+
+class SelectionSummaryTests(unittest.TestCase):
+    """The stats line shown while a chart range is selected."""
+
+    def test_charging(self):
+        points = [(0.0, 40, False), (2400.0, 88, True)]  # 40 -> 88 % in 40 min
+        self.assertEqual(
+            gui._selection_text(points, -1e9, 1e9),
+            "40 min · +48% · 0.83 min/% · 50 min to full",  # rate * 60
+        )
+
+    def test_discharging(self):
+        points = [(0.0, 97, False), (7200.0, 40, False)]  # 97 -> 40 % in 120 min
+        self.assertEqual(
+            gui._selection_text(points, -1e9, 1e9),
+            "2h 00m · -57% · 2.11 min/% · 2h 06m to empty",  # rate * 60
+        )
+
+    def test_flat(self):
+        points = [(0.0, 55, True), (600.0, 55, True)]
+        self.assertEqual(gui._selection_text(points, -1e9, 1e9), "10 min · +0% · flat")
+
+    def test_fewer_than_two_samples_selects_nothing(self):
+        self.assertIsNone(gui._selection_text([], -1e9, 1e9))
+        self.assertIsNone(gui._selection_text([(0.0, 50, False)], -1e9, 1e9))
 
 
 class DashboardLifecycleTests(unittest.TestCase):
@@ -173,6 +201,85 @@ class DashboardLifecycleTests(unittest.TestCase):
         self.assertEqual(
             proc.returncode, 0,
             f"Shutdown cleanup failed (rc={proc.returncode})\n"
+            f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
+        )
+
+
+    def test_drag_selection_shows_stats_and_click_clears(self):
+        """Dragging on the canvas selects a range, shows its stats, click clears."""
+        proc = _run_gui_script(
+            """
+            import gc, tempfile, time, types
+            from datetime import datetime, timedelta, timezone
+            from pathlib import Path
+            from battery_tracker.battery import Reading
+            from battery_tracker.db import Database
+            from battery_tracker.tracker import Tracker
+            from battery_tracker import gui
+
+            with tempfile.TemporaryDirectory() as td:
+                db = Database(Path(td) / "test.db")
+                try:
+                    # Charging run: 40 -> 84 %, one sample every 5 min over 55 min
+                    start = datetime.now(timezone.utc) - timedelta(minutes=55)
+                    for n in range(12):
+                        taken = start + timedelta(minutes=5 * n)
+                        db.add_reading(Reading(40 + 4 * n, True, True, 3600, taken))
+                    tracker = Tracker(db, notifier=None, interval=300)
+
+                    gui.open_dashboard(tracker)
+                    time.sleep(0.25)
+                    d = gui._current
+                    assert d is not None
+
+                    result = {}
+
+                    def drive(d=d):
+                        d._draw()  # make sure the chart geometry exists
+                        t0, t1, x0, x1, y0, y1 = d._geom
+                        scale = (x1 - x0) / (t1 - t0)
+                        # A couple of pixels beyond the first/last sample so the
+                        # float round-trip cannot drop them from the range
+                        xa = x0 + (d._points[0][0] - t0) * scale - 2
+                        xb = x0 + (d._points[-1][0] - t0) * scale + 2
+                        ev = lambda x: types.SimpleNamespace(x=int(round(x)), y=(y0 + y1) // 2)
+                        d._on_press(ev(xa))
+                        d._on_drag(ev(xb))
+                        result["drag_text"] = d.selection_label.cget("text")
+                        d._on_release(ev(xb))
+                        result["text"] = d.selection_label.cget("text")
+                        result["sel"] = d._selection
+                        result["band_items"] = len(d.canvas.find_withtag("sel"))
+                        # A click without a drag clears the selection
+                        d._on_press(ev(xb))
+                        d._on_release(ev(xb))
+                        result["cleared_text"] = d.selection_label.cget("text")
+                        result["sel_after_click"] = d._selection
+                        result["band_after_click"] = len(d.canvas.find_withtag("sel"))
+
+                    d.root.after(0, drive)
+                    deadline = time.time() + 5
+                    while time.time() < deadline and "cleared_text" not in result:
+                        time.sleep(0.05)
+                    assert "cleared_text" in result, "driver never ran on the UI thread"
+
+                    expected = "Selected   55 min · +44% · 1.25 min/% · 1h 15m to full   ·   click to clear"
+                    assert result["text"] == expected, f"unexpected stats: {result['text']!r}"
+                    assert result["sel"] is not None
+                    assert result["band_items"] > 0, "selection band not drawn"
+                    assert result["sel_after_click"] is None
+                    assert result["band_after_click"] == 0, "selection band not cleared"
+                    assert result["cleared_text"] == gui.SELECTION_HINT, result["cleared_text"]
+
+                    gui.shutdown()
+                    gc.collect()
+                finally:
+                    db.close()
+            """
+        )
+        self.assertEqual(
+            proc.returncode, 0,
+            f"Drag selection failed (rc={proc.returncode})\n"
             f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
         )
 

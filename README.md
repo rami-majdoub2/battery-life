@@ -23,8 +23,10 @@ above **85%** (unplug). It starts automatically when you sign in, checks every
 - **Dashboard graph** with 24 h / 3 d / 7 d / 30 d / All ranges. Green line =
   plugged in, blue = on battery, gaps mean the tracker was not running. The
   red/amber bands mark the threshold zones, alert crossings are dotted onto
-  the curve, and hovering shows the exact reading. Follows the Windows light /
-  dark theme.
+  the curve, and hovering shows the exact reading. Drag across the chart to
+  select a range and see its duration, net change, charge/discharge rate and
+  the time a 60-point charge or discharge would take at that rate. Follows the
+  Windows light / dark theme.
 - **Single instance**: launching it again while it is already running just
   opens the dashboard.
 

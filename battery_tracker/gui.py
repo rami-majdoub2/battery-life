@@ -42,6 +42,8 @@ REFRESH_SECONDS = 30
 
 FONT = ("Segoe UI", 10)
 SMALL = ("Segoe UI", 9)
+# Shown under the chart until the user drags a range on it
+SELECTION_HINT = "Drag on the chart to measure a range"
 
 _lock = threading.Lock()
 _root: tk.Tk | None = None            # hidden window owned by the UI thread
@@ -212,6 +214,30 @@ def _fmt_duration(seconds: int) -> str:
     return f"{hours}h {minutes:02d}m" if hours else f"{minutes} min"
 
 
+def _fmt_rate(rate: float) -> str:
+    """Two decimals without trailing zeros: 40/48 -> "0.83", 120/57 -> "2.1"."""
+    return f"{rate:.2f}".rstrip("0").rstrip(".")
+
+
+def _selection_text(points: list, ta: float, tb: float) -> str | None:
+    """Summary for the samples inside [ta, tb]: duration · change · rate ·
+    how long a 60-point charge (net charging) or discharge (net discharging)
+    would take at that rate. ``None`` when fewer than two samples fall inside."""
+    inside = [p for p in points if ta <= p[0] <= tb]
+    if len(inside) < 2:
+        return None
+    first, last = inside[0], inside[-1]
+    minutes = (last[0] - first[0]) / 60
+    change = last[1] - first[1]
+    text = f"{_fmt_duration(minutes * 60)} · {change:+d}%"
+    if change == 0:
+        return f"{text} · flat"
+    rate = minutes / abs(change)  # minutes per percentage point
+    text += f" · {_fmt_rate(rate)} min/%"
+    direction = "to full" if change > 0 else "to empty"
+    return f"{text} · {_fmt_duration(rate * 3600)} {direction}"
+
+
 def _status_text(record) -> str:
     if not record.ac_online:
         text = "On battery"
@@ -275,6 +301,9 @@ class Dashboard:
         self._ts_list: list = []
         self._alerts: list = []
         self._geom = None            # (t0, t1, x0, x1, y0, y1) of the last draw
+        self._selection = None       # (t_start, t_end) of the drag-selected range
+        self._selecting = False      # a drag is in progress
+        self._anchor_x = 0           # where the drag started, in canvas pixels
         self._lift = threading.Event()
         self._dirty = threading.Event()
         self._close_requested = threading.Event()
@@ -341,6 +370,7 @@ class Dashboard:
         self.percent_label = None
         self.status_label = None
         self.detail_label = None
+        self.selection_label = None
         self.alerts_frame = None
         self.footer_label = None
         self._range_buttons = {}
@@ -407,10 +437,17 @@ class Dashboard:
         self.canvas.bind("<Configure>", lambda _e: self._draw())
         self.canvas.bind("<Motion>", self._on_motion)
         self.canvas.bind("<Leave>", lambda _e: self._clear_tip())
+        self.canvas.bind("<ButtonPress-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
         self._tip_font = tkfont.Font(font=SMALL)
 
+        self.selection_label = tk.Label(frame, text=SELECTION_HINT, font=SMALL,
+                                        bg=pal["bg"], fg=pal["muted"], anchor="w")
+        self.selection_label.grid(row=3, column=0, sticky="ew", padx=16)
+
         self.alerts_frame = tk.Frame(frame, bg=pal["bg"])
-        self.alerts_frame.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 4))
+        self.alerts_frame.grid(row=4, column=0, sticky="ew", padx=16, pady=(0, 4))
 
         minutes = self.tracker.interval // 60
         self.footer_label = tk.Label(
@@ -418,13 +455,14 @@ class Dashboard:
             text=f"SQLite database: {self.db.path}   ·   checks every {minutes} min"
                  f"   ·   alerts below {self.tracker.low}% and above {self.tracker.high}%",
         )
-        self.footer_label.grid(row=4, column=0, sticky="ew", padx=16, pady=(0, 12))
+        self.footer_label.grid(row=5, column=0, sticky="ew", padx=16, pady=(0, 12))
 
     def select_range(self, key: str) -> None:
         """Switch the chart to one of the RANGES keys."""
         self._active_range = key
         self.span = next(span for k, _, span in RANGES if k == key)
         self._style_range_buttons()
+        self._set_selection(None)  # the old range may not exist in the new window
         self._refresh()
 
     def _style_range_buttons(self):
@@ -446,6 +484,7 @@ class Dashboard:
         self._alerts = self.db.alerts_since(start)
         self._update_header(now)
         self._update_alerts()
+        self._update_selection_label()  # new samples may change the selection stats
         self._draw()
 
     def _update_header(self, now):
@@ -568,6 +607,8 @@ class Dashboard:
                 color = pal["low_line"] if alert.kind == "low" else pal["high_line"]
                 canvas.create_oval(x - 5, y - 5, x + 5, y + 5, fill=color, outline=pal["panel"], width=2)
 
+        self._draw_selection()
+
     def _draw_run(self, run, xp, yp):
         canvas = self.canvas
         color = self.pal["plugged"] if run[0][2] else self.pal["on_battery"]
@@ -581,7 +622,7 @@ class Dashboard:
     # -- hover tooltip -----------------------------------------------------------
 
     def _on_motion(self, event):
-        if not self._points or self._geom is None:
+        if self._selecting or not self._points or self._geom is None:
             return
         self._clear_tip()
         t0, t1, x0, x1, y0, y1 = self._geom
@@ -622,3 +663,86 @@ class Dashboard:
 
     def _clear_tip(self):
         self.canvas.delete("tip")
+
+    # -- range selection ----------------------------------------------------------
+
+    def _on_press(self, event):
+        if self._geom is None:
+            return
+        self._selecting = True
+        self._anchor_x = min(max(event.x, self._geom[2]), self._geom[3])
+        self._clear_tip()
+        self.selection_label.config(text=SELECTION_HINT, fg=self.pal["muted"])
+
+    def _on_drag(self, event):
+        if not self._selecting or self._geom is None:
+            return
+        x = min(max(event.x, self._geom[2]), self._geom[3])
+        ta, tb = sorted((self._time_at(self._anchor_x), self._time_at(x)))
+        self._draw_selection_band(self._anchor_x, x)
+        text = _selection_text(self._points, ta, tb)
+        if text is not None:
+            self.selection_label.config(text=f"Selected   {text}", fg=self.pal["fg"])
+        else:
+            self.selection_label.config(text=SELECTION_HINT, fg=self.pal["muted"])
+
+    def _on_release(self, event):
+        if not self._selecting:
+            return
+        self._selecting = False
+        if self._geom is None:
+            return
+        x = min(max(event.x, self._geom[2]), self._geom[3])
+        if abs(x - self._anchor_x) < 4:  # a click, not a drag: clear the selection
+            self._set_selection(None)
+            return
+        self._set_selection(tuple(sorted((self._time_at(self._anchor_x), self._time_at(x)))))
+
+    def _time_at(self, x: float) -> float:
+        t0, t1, x0, x1 = self._geom[:4]
+        return t0 + (x - x0) / (x1 - x0) * (t1 - t0)
+
+    def _x_at(self, t: float) -> float:
+        t0, t1, x0, x1 = self._geom[:4]
+        return x0 + (t - t0) / (t1 - t0) * (x1 - x0)
+
+    def _set_selection(self, selection: tuple | None) -> None:
+        self._selection = selection
+        if selection is None:
+            self.canvas.delete("sel")
+        else:
+            self._draw_selection()
+        self._update_selection_label()
+
+    def _draw_selection(self):
+        """Redraw the stored selection band from its timestamps (e.g. after a refresh)."""
+        if self._selection is None or self._geom is None:
+            return
+        ta, tb = self._selection
+        self._draw_selection_band(self._x_at(ta), self._x_at(tb))
+
+    def _draw_selection_band(self, xa: float, xb: float):
+        canvas, pal = self.canvas, self.pal
+        canvas.delete("sel")
+        if self._geom is None:
+            return
+        _, _, x0, x1, y0, y1 = self._geom
+        xa, xb = max(min(xa, xb), x0), min(max(xa, xb), x1)
+        if xb - xa < 1:
+            return
+        canvas.create_rectangle(xa, y0, xb, y1, fill=pal["axis"], outline="",
+                                stipple="gray25", tags="sel")
+        canvas.create_line(xa, y0, xa, y1, fill=pal["axis"], tags="sel")
+        canvas.create_line(xb, y0, xb, y1, fill=pal["axis"], tags="sel")
+
+    def _update_selection_label(self):
+        pal = self.pal
+        if self._selection is None:
+            self.selection_label.config(text=SELECTION_HINT, fg=pal["muted"])
+            return
+        ta, tb = self._selection
+        text = _selection_text(self._points, ta, tb)
+        if text is None:
+            self.selection_label.config(text="No samples in the selected range", fg=pal["muted"])
+            return
+        self.selection_label.config(text=f"Selected   {text}   ·   click to clear", fg=pal["fg"])
