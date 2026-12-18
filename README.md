@@ -20,7 +20,7 @@ above **85%** (unplug). It starts automatically when you sign in, checks every
   fill level and colour (red / green / amber) mirror the current charge, and
   the tooltip shows percentage and power state. Left-click opens the
   dashboard; right-click has *Check now*, *Pause alerts* and *Quit*.
-- **Dashboard graph** with 24 h / 3 d / 7 d / 30 d / All ranges. Green line =
+- **Dashboard graph** with 12 h / 24 h / 3 d / 7 d / 30 d / All ranges (opens on 12 h). Green line =
   plugged in, blue = on battery, gaps mean the tracker was not running. The
   red/amber bands mark the threshold zones, alert crossings are dotted onto
   the curve, and hovering shows the exact reading. Drag across the chart to

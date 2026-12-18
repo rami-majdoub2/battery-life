@@ -25,8 +25,10 @@ from .theme import palette
 
 log = logging.getLogger(__name__)
 
-# (key, label, span); span None means everything ever recorded
+# (key, label, span); span None means everything ever recorded.
+# The first entry is the range the dashboard opens with.
 RANGES = [
+    ("12h", "12 h", timedelta(hours=12)),
     ("24h", "24 h", timedelta(hours=24)),
     ("3d", "3 days", timedelta(days=3)),
     ("7d", "7 days", timedelta(days=7)),
